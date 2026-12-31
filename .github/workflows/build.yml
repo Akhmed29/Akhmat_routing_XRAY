@@ -2,80 +2,102 @@ name: Compress and Release Geodata
 
 on:
   schedule:
-    - cron: "0 2 * * *" # Запуск каждый день в 02:00 UTC (05:00 МСК)
-  workflow_dispatch: # Ручной запуск по кнопке "Run workflow"
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: geodata-release
+  cancel-in-progress: false
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_REPO: Loyalsoldier/v2ray-rules-dat
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Скачивание оригинальных dat-файлов и контрольных сумм
+      - name: Скачать исходники одного релиза
+        shell: bash
         run: |
-          BASE_URL="https://github.com"
-          curl -fsSL -o geoip.dat "$BASE_URL/geoip.dat"
-          curl -fsSL -o geoip.dat.sha256sum "$BASE_URL/geoip.dat.sha256sum"
-          curl -fsSL -o geosite.dat "$BASE_URL/geosite.dat"
-          curl -fsSL -o geosite.dat.sha256sum "$BASE_URL/geosite.dat.sha256sum"
+          set -euo pipefail
 
-      - name: Проверка целостности исходных файлов (SHA256)
-        run: |
-          sha256sum -c geoip.dat.sha256sum
-          sha256sum -c geosite.dat.sha256sum
+          TAG=$(gh release view --repo "$SOURCE_REPO" --json tagName --jq '.tagName')
+          [[ "$TAG" =~ ^[0-9]+$ ]]
 
-      - name: Максимальное сжатие в .gz и проверка архивов
-        run: |
-          GEOIP_ORIG=$(du -h geoip.dat | cut -f1)
-          GEOSITE_ORIG=$(du -h geosite.dat | cut -f1)
+          BASE_URL="https://github.com/$SOURCE_REPO/releases/download/$TAG"
+          echo "SOURCE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Source: $BASE_URL"
 
-          gzip -9 geoip.dat
-          gzip -9 geosite.dat
-
-          # Проверка, что архивы не битые
-          gzip -t geoip.dat.gz
-          gzip -t geosite.dat.gz
-
-          # Генерация контрольных сумм для сжатых файлов
-          sha256sum geoip.dat.gz > geoip.dat.gz.sha256sum
-          sha256sum geosite.dat.gz > geosite.dat.gz.sha256sum
-
-          GEOIP_GZ=$(du -h geoip.dat.gz | cut -f1)
-          GEOSITE_GZ=$(du -h geosite.dat.gz | cut -f1)
-
-          echo "GEOIP_INFO=$GEOIP_ORIG -> $GEOIP_GZ" >> $GITHUB_ENV
-          echo "GEOSITE_INFO=$GEOSITE_ORIG -> $GEOSITE_GZ" >> $GITHUB_ENV
-          echo "GEOIP_SHA=$(cut -d' ' -f1 geoip.dat.gz.sha256sum)" >> $GITHUB_ENV
-          echo "GEOSITE_SHA=$(cut -d' ' -f1 geosite.dat.gz.sha256sum)" >> $GITHUB_ENV
-
-      - name: Формирование тега версии (Текущая дата)
-        run: echo "release_tag=$(date +'%Y%m%d%H%M')" >> $GITHUB_ENV
-
-      - name: Публикация релиза на GitHub
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ env.release_tag }}" \
-            --title "Geodata Update ${{ env.release_tag }}" \
-            --notes "Автоматическое сжатие правил Loyalsoldier с проверкой SHA256.
-
-          ### Размеры и хеши
-          * **geoip.dat.gz:** \`${{ env.GEOIP_INFO }}\` | SHA256: \`${{ env.GEOIP_SHA }}\`
-          * **geosite.dat.gz:** \`${{ env.GEOSITE_INFO }}\` | SHA256: \`${{ env.GEOSITE_SHA }}\`" \
-            geoip.dat.gz geoip.dat.gz.sha256sum \
-            geosite.dat.gz geosite.dat.gz.sha256sum
-
-      - name: Очистка старых релизов (оставляем 5 последних)
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release list --limit 100 --json tagName -q '.[5:][].tagName' | while read -r old_tag; do
-            if [ -n "$old_tag" ]; then
-              gh release delete "$old_tag" --yes --cleanup-tag || true
-            fi
+          mkdir -p dist
+          cd dist
+          for file in geoip.dat geoip.dat.sha256sum geosite.dat geosite.dat.sha256sum; do
+            curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 180 \
+              "$BASE_URL/$file" -o "$file"
+            test -s "$file"
           done
+
+      - name: SHA256, сжатие и проверка архивов
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+
+          sha256sum --strict -c geoip.dat.sha256sum
+          sha256sum --strict -c geosite.dat.sha256sum
+
+          printf 'Источник: https://github.com/%s/releases/tag/%s\n\n' "$SOURCE_REPO" "$SOURCE_TAG" > notes.md
+          printf '| Файл | Исходный размер | Сжатый размер | SHA256 архива |\n|---|---:|---:|---|\n' >> notes.md
+
+          for file in geoip.dat geosite.dat; do
+            original=$(stat -c%s "$file")
+            expected=$(sha256sum "$file" | cut -d' ' -f1)
+
+            gzip -9 -n -k "$file"
+            gzip -t "$file.gz"
+            actual=$(gzip -cd "$file.gz" | sha256sum | cut -d' ' -f1)
+            test "$actual" = "$expected"
+
+            sha256sum "$file.gz" > "$file.gz.sha256sum"
+            sha256sum --strict -c "$file.gz.sha256sum"
+
+            compressed=$(stat -c%s "$file.gz")
+            hash=$(cut -d' ' -f1 "$file.gz.sha256sum")
+            printf '| %s.gz | %s Б | %s Б | %s |\n' "$file" "$original" "$compressed" "$hash" >> notes.md
+          done
+
+      - name: Опубликовать релиз
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG=$(date -u +'%Y%m%d%H%M%S')
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest \
+            --title "Geodata Update $TAG" \
+            --notes-file dist/notes.md \
+            dist/geoip.dat.gz dist/geoip.dat.gz.sha256sum \
+            dist/geosite.dat.gz dist/geosite.dat.gz.sha256sum
+
+      - name: Оставить 5 последних релизов Geodata
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" \
+            --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName,name,isLatest \
+            | jq -r '[.[] | select(
+                (.tagName | test("^[0-9]{12,14}$")) and
+                ((.name // "") | (startswith("Geodata Update ") or startswith("Обновление геоданных ")))
+              )] | sort_by(.tagName) | reverse | .[5:][] | select(.isLatest | not) | .tagName' \
+            | while IFS= read -r tag; do
+                echo "Deleting old geodata release: $tag"
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done
