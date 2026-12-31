@@ -13,11 +13,11 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Скачивание оригинальных dat-файлов и контрольных сумм
         run: |
-          BASE_URL="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
+          BASE_URL="https://github.com"
           curl -fsSL -o geoip.dat "$BASE_URL/geoip.dat"
           curl -fsSL -o geoip.dat.sha256sum "$BASE_URL/geoip.dat.sha256sum"
           curl -fsSL -o geosite.dat "$BASE_URL/geosite.dat"
@@ -70,11 +70,12 @@ jobs:
             geosite.dat.gz geosite.dat.gz.sha256sum
 
       - name: Очистка старых релизов (оставляем 5 последних)
+        continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release list --limit 100 --json tagName -q '.[5:][].tagName' | while read -r old_tag; do
             if [ -n "$old_tag" ]; then
-              gh release delete "$old_tag" --yes --cleanup-tag
+              gh release delete "$old_tag" --yes --cleanup-tag || true
             fi
           done
