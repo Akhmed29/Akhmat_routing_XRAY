@@ -1,34 +1,58 @@
 name: Compress and Release Geodata
 
-# Настраиваем расписание
 on:
   schedule:
     - cron: "0 2 * * *" # Запуск каждый день в 02:00 UTC (05:00 МСК)
-  workflow_dispatch: # Позволяет запускать скрипт вручную по кнопке "Run workflow"
+  workflow_dispatch: # Ручной запуск по кнопке "Run workflow"
 
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Выдаем права на создание релиза
+      contents: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4 # КРИТИЧЕСКИ ВАЖНО: без этого шага gh release create не сработает
+        uses: actions/checkout@v4
 
-      - name: Скачивание оригинальных dat-файлов
+      - name: Скачивание оригинальных dat-файлов и контрольных сумм
         run: |
-          curl -sL -o geoip.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat
-          curl -sL -o geosite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+          BASE_URL="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download"
+          curl -fsSL -o geoip.dat "$BASE_URL/geoip.dat"
+          curl -fsSL -o geoip.dat.sha256sum "$BASE_URL/geoip.dat.sha256sum"
+          curl -fsSL -o geosite.dat "$BASE_URL/geosite.dat"
+          curl -fsSL -o geosite.dat.sha256sum "$BASE_URL/geosite.dat.sha256sum"
 
-      - name: Максимальное сжатие в .gz
+      - name: Проверка целостности исходных файлов (SHA256)
         run: |
+          sha256sum -c geoip.dat.sha256sum
+          sha256sum -c geosite.dat.sha256sum
+
+      - name: Максимальное сжатие в .gz и проверка архивов
+        run: |
+          GEOIP_ORIG=$(du -h geoip.dat | cut -f1)
+          GEOSITE_ORIG=$(du -h geosite.dat | cut -f1)
+
           gzip -9 geoip.dat
           gzip -9 geosite.dat
-          # На выходе получаются файлы geoip.dat.gz и geosite.dat.gz
+
+          # Проверка, что архивы не битые
+          gzip -t geoip.dat.gz
+          gzip -t geosite.dat.gz
+
+          # Генерация контрольных сумм для сжатых файлов
+          sha256sum geoip.dat.gz > geoip.dat.gz.sha256sum
+          sha256sum geosite.dat.gz > geosite.dat.gz.sha256sum
+
+          GEOIP_GZ=$(du -h geoip.dat.gz | cut -f1)
+          GEOSITE_GZ=$(du -h geosite.dat.gz | cut -f1)
+
+          echo "GEOIP_INFO=$GEOIP_ORIG -> $GEOIP_GZ" >> $GITHUB_ENV
+          echo "GEOSITE_INFO=$GEOSITE_ORIG -> $GEOSITE_GZ" >> $GITHUB_ENV
+          echo "GEOIP_SHA=$(cut -d' ' -f1 geoip.dat.gz.sha256sum)" >> $GITHUB_ENV
+          echo "GEOSITE_SHA=$(cut -d' ' -f1 geosite.dat.gz.sha256sum)" >> $GITHUB_ENV
 
       - name: Формирование тега версии (Текущая дата)
-        id: tag
         run: echo "release_tag=$(date +'%Y%m%d%H%M')" >> $GITHUB_ENV
 
       - name: Публикация релиза на GitHub
@@ -36,6 +60,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ env.release_tag }}" \
-            --title "Обновление геоданных ${{ env.release_tag }}" \
-            --notes "Автоматическое сжатие правил Loyalsoldier" \
-            geoip.dat.gz geosite.dat.gz
+            --title "Geodata Update ${{ env.release_tag }}" \
+            --notes "Автоматическое сжатие правил Loyalsoldier с проверкой SHA256.
+
+          ### Размеры и хеши
+          * **geoip.dat.gz:** \`${{ env.GEOIP_INFO }}\` | SHA256: \`${{ env.GEOIP_SHA }}\`
+          * **geosite.dat.gz:** \`${{ env.GEOSITE_INFO }}\` | SHA256: \`${{ env.GEOSITE_SHA }}\`" \
+            geoip.dat.gz geoip.dat.gz.sha256sum \
+            geosite.dat.gz geosite.dat.gz.sha256sum
+
+      - name: Очистка старых релизов (оставляем 5 последних)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --limit 100 --json tagName -q '.[5:][].tagName' | while read -r old_tag; do
+            if [ -n "$old_tag" ]; then
+              gh release delete "$old_tag" --yes --cleanup-tag
+            fi
+          done
