@@ -41,6 +41,16 @@ jobs:
             test -s "$file"
           done
 
+          curl -fsSL --retry 4 --retry-all-errors --connect-timeout 15 --max-time 60 \
+            "https://raw.githubusercontent.com/$SOURCE_REPO/$TAG/LICENSE" -o LICENSE-Loyalsoldier.txt
+          test -s LICENSE-Loyalsoldier.txt
+          printf '%s\n' \
+            "Source: https://github.com/$SOURCE_REPO/releases/tag/$TAG" \
+            "Full and compact databases derived from Loyalsoldier/v2ray-rules-dat (GPL-3.0 repository)." \
+            "All selected protobuf entries preserved unchanged. Source provenance: upstream README and release manifest." \
+            "Build source: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/workflows/build.yml" \
+            "Underlying data sources may have separate license and attribution terms." > NOTICE-GEODATA.md
+
       - name: SHA256, сжатие и проверка архивов
         shell: bash
         run: |
@@ -56,6 +66,7 @@ jobs:
           for file in geoip.dat geosite.dat; do
             original=$(stat -c%s "$file")
             expected=$(sha256sum "$file" | cut -d' ' -f1)
+            printf '%s\n' "$expected" > "$file.sha256"
 
             gzip -9 -n -k "$file"
             gzip -t "$file.gz"
@@ -70,6 +81,188 @@ jobs:
             printf '| %s.gz | %s Б | %s Б | %s |\n' "$file" "$original" "$compressed" "$hash" >> notes.md
           done
 
+      - name: Собрать компактные RU Lite и RU Plus
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - --input-dir dist --output-dir dist --source-tag "$SOURCE_TAG" <<'PY'
+          #!/usr/bin/env python3
+          """Lossless category selection for V2Ray/Xray GeoIP and GeoSite list protobufs.
+          Source schema:
+          https://github.com/v2fly/v2ray-core/blob/master/app/router/config.proto
+          https://github.com/XTLS/Xray-core/blob/main/common/geodata/geodat.proto
+          Every selected complete encoded entry is preserved byte for byte.
+          """
+          import argparse
+          import gzip
+          import hashlib
+          import json
+          from pathlib import Path
+
+          DEFAULT_SITE = {
+              "category-gov-ru", "category-bank-ru", "category-retail-ru",
+              "category-travel-ru", "category-ecommerce-ru",
+              "category-entertainment-ru", "category-media-ru",
+              "category-speedtest", "category-ip-geo-detect", "private",
+              "mailru-group", "yandex", "x5", "category-ads", "win-spy",
+          }
+          DEFAULT_IP = {"private"}
+          ROUTE_KEYS = ("DirectSites", "ProxySites", "BlockSites", "DirectIp", "ProxyIp", "BlockIp")
+
+          def varint(data, pos):
+              value = 0
+              for shift in range(0, 70, 7):
+                  if pos >= len(data):
+                      raise ValueError("truncated varint")
+                  octet = data[pos]
+                  pos += 1
+                  if shift == 63 and octet > 1:
+                      raise ValueError("varint overflow")
+                  value |= (octet & 0x7f) << shift
+                  if not octet & 0x80:
+                      return value, pos
+              raise ValueError("varint overflow")
+
+          def fields(data):
+              pos = 0
+              while pos < len(data):
+                  start = pos
+                  key, pos = varint(data, pos)
+                  number, wire = key >> 3, key & 7
+                  if not number or number > (1 << 29) - 1:
+                      raise ValueError("invalid field number")
+                  if wire == 2:
+                      size, pos = varint(data, pos)
+                      end = pos + size
+                      if end > len(data):
+                          raise ValueError("truncated length-delimited field")
+                      value = data[pos:end]
+                      pos = end
+                  elif wire == 0:
+                      value, pos = varint(data, pos)
+                  elif wire in (1, 5):
+                      size = 8 if wire == 1 else 4
+                      if pos + size > len(data):
+                          raise ValueError("truncated fixed-length field")
+                      value = data[pos:pos + size]
+                      pos += size
+                  else:
+                      raise ValueError(f"unsupported protobuf wire type {wire}")
+                  yield number, wire, value, data[start:pos]
+
+          def read_list(data):
+              entries = {}
+              for number, wire, value, raw in fields(data):
+                  if (number, wire) != (1, 2):
+                      raise ValueError("unexpected list schema; refusing to alter")
+                  names = []
+                  count = 0
+                  for n, w, v, _ in fields(value):
+                      if (n, w) == (1, 2):
+                          names.append(v.decode("utf-8").lower())
+                      elif (n, w) == (2, 2):
+                          count += 1
+                  if len(names) != 1 or not names[0] or names[0] in entries:
+                      raise ValueError("missing or duplicate category")
+                  entries[names[0]] = (raw, count)
+              if not entries:
+                  raise ValueError("empty geodata list")
+              return entries
+
+          def categories(profile=None):
+              if profile is None:
+                  return set(DEFAULT_IP), set(DEFAULT_SITE)
+              if not isinstance(profile, dict):
+                  raise ValueError("expected Happ/INCY routing profile object")
+              result = {"geoip": set(), "geosite": set()}
+              for key in ROUTE_KEYS:
+                  values = profile.get(key, [])
+                  if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                      raise ValueError(f"{key} must be a list of strings")
+                  for value in values:
+                      if value.lower().startswith(("geoip:", "geosite:")):
+                          kind, name = value.lower().split(":", 1)
+                          name = name.lstrip("!").split("@", 1)[0]
+                          if not name:
+                              raise ValueError(f"empty category in {key}")
+                          result[kind].add(name)
+              return result["geoip"], result["geosite"]
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def select(entries, required):
+              if not required:
+                  raise ValueError("refusing to build an empty geodata file")
+              missing = required - entries.keys()
+              if missing:
+                  raise ValueError("missing required categories: " + ", ".join(sorted(missing)))
+              empty = [name for name in sorted(required) if not entries[name][1]]
+              if empty:
+                  raise ValueError("empty required categories: " + ", ".join(empty))
+              data = b"".join(raw for name, (raw, _) in entries.items() if name in required)
+              check = read_list(data)
+              if set(check) != required or any(check[n] != entries[n] for n in required):
+                  raise ValueError("round-trip verification failed")
+              return data
+
+          def save(path, data):
+              path.write_bytes(data)
+              path.with_name(path.name + ".sha256").write_text(sha(data) + "\n", encoding="ascii")
+              path.with_name(path.name + ".sha256sum").write_text(f"{sha(data)}  {path.name}\n", encoding="ascii")
+              with path.with_name(path.name + ".gz").open("wb") as stream:
+                  with gzip.GzipFile(filename="", mode="wb", fileobj=stream, compresslevel=9, mtime=0) as archive:
+                      archive.write(data)
+              gz = path.with_name(path.name + ".gz")
+              if gzip.decompress(gz.read_bytes()) != data:
+                  raise ValueError("gzip verification failed")
+              gz.with_name(gz.name + ".sha256sum").write_text(f"{sha(gz.read_bytes())}  {gz.name}\n", encoding="ascii")
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--input-dir", required=True, type=Path)
+              parser.add_argument("--output-dir", required=True, type=Path)
+              parser.add_argument("--profile", type=Path, help="Optional Happ or INCY routing JSON; default is AKHMAT's current routing rules")
+              parser.add_argument("--source-tag", default="unknown", help="Upstream version for manifest")
+              args = parser.parse_args()
+              profile = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else None
+              ip, site = categories(profile)
+              # The extended variant adds categories to the database, not to the routing rules.
+              variants = {"ru-lite": {"geoip": ip, "geosite": site},
+                          "ru-plus": {"geoip": ip | {"ru", "private"},
+                                      "geosite": site | {"category-ru", "tld-ru"}}}
+              originals = {k: (args.input_dir / (k + ".dat")).read_bytes() for k in ("geoip", "geosite")}
+              entries = {k: read_list(v) for k, v in originals.items()}
+              plan = {(variant, kind): select(entries[kind], required)
+                      for variant, requirements in variants.items()
+                      for kind, required in requirements.items()}
+              # No output until all four selections have passed the schema/category checks.
+              args.output_dir.mkdir(parents=True, exist_ok=True)
+              manifest = {"source": "https://github.com/Loyalsoldier/v2ray-rules-dat",
+                          "source_tag": args.source_tag,
+                          "originals": {k: {"size": len(v), "sha256": sha(v), "categories": len(entries[k])}
+                                        for k, v in originals.items()}, "variants": {}}
+              for variant, requirements in variants.items():
+                  manifest["variants"][variant] = {}
+                  for kind, required in requirements.items():
+                      data = plan[(variant, kind)]
+                      name = f"{kind}-{variant}.dat"
+                      save(args.output_dir / name, data)
+                      manifest["variants"][variant][kind] = {
+                          "file": name, "size": len(data), "sha256": sha(data),
+                          "categories": {n: entries[kind][n][1] for n in sorted(required)},
+                          "gzip_size": (args.output_dir / (name + ".gz")).stat().st_size,
+                      }
+                      print(f"{name}: {len(originals[kind]):,} -> {len(data):,} bytes; {len(required)} categories")
+              (args.output_dir / "ru-geodata-manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          if __name__ == "__main__":
+              main()
+          PY
+          printf '\n### Компактные базы (размеры в байтах)\n\n' >> dist/notes.md
+          jq -r '.variants | to_entries[] | "- " + .key + ": " + ((.value.geoip.size + .value.geosite.size)|tostring) + " Б (DAT); " + ((.value.geoip.gzip_size + .value.geosite.gzip_size)|tostring) + " Б (gzip)"' dist/ru-geodata-manifest.json >> dist/notes.md
+          printf '\nЛицензия и происхождение данных: см. NOTICE-GEODATA.md и LICENSE-Loyalsoldier.txt.\n' >> dist/notes.md
+
       - name: Опубликовать релиз
         shell: bash
         run: |
@@ -82,8 +275,13 @@ jobs:
             --latest \
             --title "Geodata Update $TAG" \
             --notes-file dist/notes.md \
+            dist/geoip.dat dist/geoip.dat.sha256 \
+            dist/geosite.dat dist/geosite.dat.sha256 \
             dist/geoip.dat.gz dist/geoip.dat.gz.sha256sum \
-            dist/geosite.dat.gz dist/geosite.dat.gz.sha256sum
+            dist/geosite.dat.gz dist/geosite.dat.gz.sha256sum \
+            dist/*-ru-*.dat dist/*-ru-*.dat.sha256 \
+            dist/*-ru-*.dat.gz dist/*-ru-*.dat.gz.sha256sum \
+            dist/ru-geodata-manifest.json dist/LICENSE-Loyalsoldier.txt dist/NOTICE-GEODATA.md
 
       - name: Оставить 5 последних релизов Geodata
         continue-on-error: true
